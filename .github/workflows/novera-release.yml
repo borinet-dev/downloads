@@ -1,0 +1,81 @@
+name: Publish Novera APK
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - NoveraMobile.apk
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: novera-apk-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+
+      - name: Publish the APK as the latest release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          apk=NoveraMobile.apk
+          aapt=$(printf '%s\n' "$ANDROID_HOME"/build-tools/*/aapt | sort -V | tail -n 1)
+          metadata=$("$aapt" dump badging "$apk")
+          version_code=$(sed -n "s/^package: .*versionCode='\([0-9]*\)'.*/\1/p" <<< "$metadata")
+          version_name=$(sed -n "s/^package: .*versionName='\([^']*\)'.*/\1/p" <<< "$metadata")
+          if [[ ! "$version_code" =~ ^[1-9][0-9]*$ ]]; then
+            echo "Could not read the Android version code."
+            exit 1
+          fi
+          tag="novera-$version_code"
+          expected_digest="sha256:$(sha256sum "$apk" | cut -d ' ' -f 1)"
+
+          latest_tag=$(gh release list --limit 100 --json tagName,isLatest \
+            --jq '.[] | select(.isLatest) | .tagName')
+          if [[ "$latest_tag" =~ ^novera-([0-9]+)$ ]] && (( version_code < BASH_REMATCH[1] )); then
+            echo "APK version $version_code is older than the latest release $latest_tag."
+            exit 1
+          fi
+
+          if ! release=$(gh release view "$tag" --json isDraft,assets 2>/dev/null); then
+            gh release create "$tag" --draft --target "$(git rev-parse HEAD)" \
+              --title "노베라 모바일앱 ${version_name:-$version_code}" \
+              --notes "노베라 모바일앱 안드로이드 설치 파일입니다. 버전 코드 $version_code."
+            release=$(gh release view "$tag" --json isDraft,assets)
+          fi
+
+          asset_filter='.assets[] | select(.name == "NoveraMobile.apk" and .state == "uploaded") | .digest // empty'
+          digest=$(jq -r "$asset_filter" <<< "$release")
+          if [[ -z "$digest" && "$(jq -r .isDraft <<< "$release")" == true ]]; then
+            gh release upload "$tag" "$apk"
+            digest=$(gh release view "$tag" --json assets --jq "$asset_filter")
+          fi
+          if [[ "$digest" != "$expected_digest" ]]; then
+            echo "Release $tag does not contain this APK. Increment the APK version code before publishing a different file."
+            exit 1
+          fi
+
+          current_blob=$(gh api "repos/$GH_REPO/contents/$apk?ref=main" -H 'Accept: application/vnd.github.object+json' --jq .sha)
+          if [[ "$current_blob" != "$(git rev-parse "HEAD:$apk")" ]]; then
+            echo "A newer APK was pushed while this run was active."
+            exit 0
+          fi
+          if [[ "$latest_tag" != "$tag" ]]; then
+            gh release edit "$tag" --draft=false --latest
+          fi
+          echo "Verified latest release $tag with APK digest $digest."
